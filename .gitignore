@@ -1,0 +1,9 @@
+.venv/
+data/
+__pycache__/
+.pytest_cache/
+.env
+*.sqlite3
+data-*/
+cloudflared.exe
+*.log
