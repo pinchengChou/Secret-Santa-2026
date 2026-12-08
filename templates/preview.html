@@ -1,0 +1,1 @@
+{% extends 'base.html' %}{% block content %}<section class="panel narrow"><p class="eyebrow">TEST EMAIL PREVIEW</p><h1 class="small-title">測試信件預覽</h1><dl><dt>收件人</dt><dd>{{r.address}}</dd><dt>主旨</dt><dd>{{r.subject}}</dd><dt>內文</dt><dd class="message">{{r.body}}</dd></dl><a href="/admin">返回管理後台</a></section>{% endblock %}
