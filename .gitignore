@@ -7,3 +7,6 @@ __pycache__/
 data-*/
 cloudflared.exe
 *.log
+ngrok-domain.txt
+ngrok-authtoken.txt
+ngrok.exe

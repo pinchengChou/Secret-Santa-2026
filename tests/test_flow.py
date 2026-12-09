@@ -8,6 +8,10 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import app as m
 from fastapi.testclient import TestClient
 
+def local(**kw):
+    # Admin routes only answer genuine loopback requests, so the test client must look like one.
+    return TestClient(m.app,base_url='http://127.0.0.1',client=('127.0.0.1',50000),**kw)
+
 def field(response,name):
     return html.unescape(re.search(r'name="'+name+r'" value="([^"]*)"',response.text).group(1))
 def post(client,url,source,**data):
@@ -17,7 +21,7 @@ def person(name,i):
 
 def test_full_flow():
     m.init()
-    a=TestClient(m.app); p=TestClient(m.app); outsider=TestClient(m.app)
+    a=local(); p=local(); outsider=local()
     assert outsider.get('/admin',follow_redirects=False).status_code==303
     login=a.get('/admin/login'); assert post(a,'/admin/login',login,password='test-password-only').status_code==303
     panel=a.get('/admin'); assert post(a,'/admin/action',panel,action='settings',roster='測試甲\n測試乙\n測試丙',target='3',pack_date='2026-12-18',release_at='2026-12-19T09:00').status_code==303
@@ -73,7 +77,7 @@ def test_full_flow():
 
 def test_admin_smtp(monkeypatch,tmp_path):
     monkeypatch.setattr(m,'DATA',tmp_path); monkeypatch.setattr(m,'DB',tmp_path/'test.sqlite3'); monkeypatch.delenv('MAIL_MODE',raising=False)
-    m.init(); a=TestClient(m.app); outsider=TestClient(m.app)
+    m.init(); a=local(); outsider=local()
     post(a,'/admin/login',a.get('/admin/login'),password='test-password-only')
     assert outsider.post('/admin/mail',data={},follow_redirects=False).status_code==303
     pw='abcdefghijklmnop'; cfg=dict(action='save',sender='bot@gmail.com',sender_name='Gift Bot',password=pw,port='465',mode='smtp')
@@ -105,7 +109,7 @@ def test_admin_smtp(monkeypatch,tmp_path):
 
 def test_event_gate_backup_and_retry(monkeypatch,tmp_path):
     monkeypatch.setattr(m,'DATA',tmp_path); monkeypatch.setattr(m,'DB',tmp_path/'gift.sqlite3'); monkeypatch.setattr(m,'PROFILE','production'); m.init()
-    a=TestClient(m.app); visitor=TestClient(m.app)
+    a=local(); visitor=local()
     assert visitor.get('/',follow_redirects=False).headers['location']=='/access'
     assert visitor.get('/edit',follow_redirects=False).headers['location']=='/access'
     assert visitor.post('/save',data={},follow_redirects=False).headers['location']=='/access'
@@ -135,6 +139,52 @@ def test_event_gate_backup_and_retry(monkeypatch,tmp_path):
 
 def test_test_profile_rejects_live_mode(monkeypatch,tmp_path):
     monkeypatch.setattr(m,'DATA',tmp_path); monkeypatch.setattr(m,'DB',tmp_path/'gift.sqlite3'); monkeypatch.setattr(m,'PROFILE','test'); monkeypatch.delenv('MAIL_MODE',raising=False); m.init()
-    a=TestClient(m.app); post(a,'/admin/login',a.get('/admin/login'),password='test-password-only')
+    a=local(); post(a,'/admin/login',a.get('/admin/login'),password='test-password-only')
     r=post(a,'/admin/mail',a.get('/admin'),action='save',sender='bot@gmail.com',sender_name='Bot',password='abcdefghijklmnop',port='465',mode='smtp')
     assert r.status_code==400 and not (tmp_path/'smtp-secrets.json').exists()
+
+def test_admin_is_local_only():
+    m.init()
+    admin_paths=['/admin','/admin/login','/admin/add','/admin/preview/1','/admin/action','/admin/mail','/admin/','/admin/nope','/ADMIN']
+    assert {r.path for r in m.app.routes if r.path.startswith('/admin')}<={'/admin','/admin/login','/admin/add','/admin/action','/admin/mail','/admin/preview/{job_id}'}
+    a=local(); assert a.get('/admin/login').status_code==200
+    assert post(a,'/admin/login',a.get('/admin/login'),password='test-password-only').status_code==303
+    assert a.get('/admin').status_code==200 and '管理員' in a.get('/').text
+    sc=a.get('/').headers.get('set-cookie','')
+    assert 'secure' not in sc.lower()
+    unknown=local().get('/no-such-page'); assert unknown.status_code in (303,404)
+    hostile=[('example.ngrok-free.app',{}),('127.0.0.1.evil.com',{}),('localhost',{'X-Forwarded-For':'203.0.113.9'}),('localhost',{'X-Forwarded-Host':'x.example'}),
+        ('localhost',{'X-Forwarded-Proto':'https'}),('localhost',{'X-Real-IP':'1.2.3.4'}),('localhost',{'Forwarded':'for=1.2.3.4'}),('localhost',{'CF-Connecting-IP':'1.2.3.4'}),
+        ('localhost',{'CF-Ray':'abc'}),('localhost',{'Ngrok-Skip-Browser-Warning':'1'}),('localhost',{'ngrok-trace-id':'1'})]
+    for host,hdr in hostile:
+        c=TestClient(m.app,base_url='http://127.0.0.1',client=('127.0.0.1',50000))
+        for path in admin_paths:
+            r=c.get(path,headers={'Host':host,**hdr},follow_redirects=False)
+            assert r.status_code==404 and r.json()=={'detail':'Not Found'} and 'set-cookie' not in r.headers, (host,hdr,path)
+        # a valid admin session cookie must not help either
+        r=a.get('/admin',headers={'Host':host,**hdr},follow_redirects=False); assert r.status_code==404, (host,hdr)
+        assert c.post('/admin/login',data={'password':'test-password-only'},headers={'Host':host,**hdr},follow_redirects=False).status_code==404
+    # non-loopback socket peer (e.g. LAN) with a loopback Host header
+    far=TestClient(m.app,base_url='http://127.0.0.1',client=('192.168.1.20',50000))
+    assert far.get('/admin/login',follow_redirects=False).status_code==404
+    assert TestClient(m.app,base_url='http://localhost',client=('::1',50000)).get('/admin/login').status_code==200
+    assert TestClient(m.app,base_url='http://localhost:8001',client=('127.0.0.1',50000)).get('/admin/login').status_code==200
+
+def test_public_pages_hide_admin_link(monkeypatch):
+    m.init()
+    pub=TestClient(m.app,base_url='https://gift.example.com',client=('127.0.0.1',50000),headers={'X-Forwarded-For':'203.0.113.9'})
+    r=pub.get('/'); assert r.status_code==200 and '/admin' not in r.text
+    assert local().get('/').text.count('href="/admin"')==1
+
+def test_cookie_secure_only_for_non_local(monkeypatch):
+    from starlette.applications import Starlette
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route
+    monkeypatch.setenv('COOKIE_SECURE','1')
+    def page(req): req.session['x']=1; return PlainTextResponse('ok')
+    gate=m.AdminGate(Starlette(routes=[Route('/',page),Route('/admin',page)]))
+    pub=TestClient(gate,base_url='https://gift.example.com',client=('127.0.0.1',50000),headers={'X-Forwarded-For':'203.0.113.9'})
+    assert 'secure' in pub.get('/').headers['set-cookie'].lower()
+    loc=TestClient(gate,base_url='http://localhost',client=('127.0.0.1',50000))
+    assert 'secure' not in loc.get('/admin').headers['set-cookie'].lower()
+

@@ -1,4 +1,4 @@
-import asyncio, hashlib, hmac, json, os, re, secrets, smtplib, sqlite3, ssl, time
+import asyncio, hashlib, hmac, ipaddress, json, os, re, secrets, smtplib, sqlite3, ssl, time
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime
 from email.message import EmailMessage
@@ -6,7 +6,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from urllib.parse import parse_qs
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -175,6 +175,8 @@ async def lifespan(app):
 app=FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 
+SECURITY_HEADERS={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}
+
 @app.middleware('http')
 async def headers(request,call_next):
     path=request.url.path
@@ -184,16 +186,55 @@ async def headers(request,call_next):
             res=redirect('/access')
         else: res=await call_next(request)
     else: res=await call_next(request)
-    res.headers['Cache-Control']='no-store'; res.headers['X-Content-Type-Options']='nosniff'; res.headers['Referrer-Policy']='no-referrer'; res.headers['X-Frame-Options']='DENY'; res.headers['Content-Security-Policy']="default-src 'self'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    res.headers.update(SECURITY_HEADERS)
     return res
 
-app.add_middleware(SessionMiddleware,secret_key=SECRET,https_only=os.environ.get('COOKIE_SECURE','0')=='1',same_site='lax',max_age=43200)
+# The admin console is reachable only from the host machine itself (never through a tunnel/proxy).
+# A request is local only if the raw socket peer is loopback, the Host is a loopback name and no
+# proxy/tunnel header is present. uvicorn may rewrite scope['client'] from X-Forwarded-For, which is
+# why the headers are checked as well: a tunneled request always carries at least one of them.
+LOCAL_HOSTS={'127.0.0.1','localhost','[::1]'}
+PROXY_HEADERS={b'forwarded',b'x-real-ip',b'true-client-ip',b'via'}
+PROXY_PREFIXES=(b'x-forwarded-',b'cf-',b'ngrok-')
+def is_local(scope):
+    client=scope.get('client')
+    try:
+        ip=ipaddress.ip_address(client[0])
+        if getattr(ip,'ipv4_mapped',None): ip=ip.ipv4_mapped
+        if not ip.is_loopback: return False
+    except (TypeError,ValueError,IndexError): return False
+    hosts=[v for k,v in scope.get('headers',()) if k==b'host']
+    if len(hosts)!=1: return False
+    host=hosts[0].decode('latin-1').strip().lower()
+    host=host[:host.index(']')+1] if host.startswith('[') and ']' in host else host.rsplit(':',1)[0] if host.count(':')==1 else host
+    if host not in LOCAL_HOSTS: return False
+    return not any(k in PROXY_HEADERS or k.startswith(PROXY_PREFIXES) for k,_ in scope.get('headers',()))
+def is_admin_path(path): return path.lower().startswith('/admin')
+
+class AdminGate:
+    """Outermost ASGI layer: non-local admin requests get a bare 404 before any session/passcode logic.
+    Local requests use a session cookie without the Secure flag (plain http on the host machine);
+    every other request keeps COOKIE_SECURE as configured."""
+    def __init__(self,app):
+        self.app=app
+        opts=dict(secret_key=SECRET,same_site='lax',max_age=43200)
+        self.secure=SessionMiddleware(app,https_only=os.environ.get('COOKIE_SECURE','0')=='1',**opts)
+        self.plain=SessionMiddleware(app,https_only=False,**opts)
+    async def __call__(self,scope,receive,send):
+        if scope['type'] not in ('http','websocket'): return await self.app(scope,receive,send)
+        local=is_local(scope)
+        if not local and is_admin_path(scope['path']):
+            if scope['type']=='websocket': return await send({'type':'websocket.close','code':1008})
+            return await JSONResponse({'detail':'Not Found'},status_code=404,headers=SECURITY_HEADERS)(scope,receive,send)
+        await (self.plain if local else self.secure)(scope,receive,send)
+
+app.add_middleware(AdminGate)
 
 def csrf(req):
     if 'csrf' not in req.session: req.session['csrf']=secrets.token_urlsafe(24)
     return req.session['csrf']
 def render(req,template,status=200,**kw):
-    return HTMLResponse(ENV.get_template(template).render(csrf=csrf(req),fields=FIELDS,mode=kw.pop('mode',MODE),**kw),status_code=status)
+    return HTMLResponse(ENV.get_template(template).render(csrf=csrf(req),fields=FIELDS,mode=kw.pop('mode',MODE),local_admin=is_local(req.scope),**kw),status_code=status)
 def redirect(path): return RedirectResponse(path,status_code=303)
 def auth(req): return req.session.get('admin') is True
 async def form(req):
